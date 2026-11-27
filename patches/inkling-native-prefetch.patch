@@ -1,0 +1,645 @@
+diff --git a/conversion/inkling2.py b/conversion/inkling2.py
+index 63e73a6..a4a47d1 100644
+--- a/conversion/inkling2.py
++++ b/conversion/inkling2.py
+@@ -114,6 +114,16 @@ class Inkling2Model(TextModel):
+         self.is_swa = [t == "hybrid_sliding" for t in types]
+ 
+     def dequant_model(self):
++        # The native sidecar retains all 48 packed projections and their scales.
++        # The GGUF holds the dense backbone and explicit scalar projection handles.
++        if __import__("os").environ.get("INKLING_NATIVE_EXPORT"):
++            for key in list(self.model_tensors):
++                if ".experts." in key:
++                    if key.endswith((".w13_weight", ".w2_weight")):
++                        self.model_tensors[key] = lambda: torch.zeros(1, dtype=torch.float32)
++                    else:
++                        del self.model_tensors[key]
++            return
+         for name in list(self.model_tensors):
+             if not name.endswith((".w13_weight", ".w2_weight")):
+                 continue
+@@ -248,6 +258,10 @@ class Inkling2Model(TextModel):
+         return super().tensor_force_quant(name, new_name, bid, n_dims)
+ 
+     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
++        if __import__("os").environ.get("INKLING_NATIVE_EXPORT") and name.endswith((".w13_weight", ".w2_weight")):
++            target = name.replace(".w13_weight", ".gate_up_proj").replace(".w2_weight", ".down_proj")
++            yield self.map_tensor_name(target, try_suffixes=()) + ".weight", data_torch
++            return
+         if name in self._packed_experts:
+             target = name.replace(".w13_weight", ".gate_up_proj").replace(".w2_weight", ".down_proj")
+             yield self.map_tensor_name(target, try_suffixes=()) + ".weight", cast("Tensor", self._packed_experts[name])
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 3e1f167..3c143c1 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2809,7 +2809,13 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+         nb1, nb2, nb3, stream);
+ }
+ 
++#include "inkling-native.cuh"
++
+ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
++    if (inkling_native_node(dst)) {
++        inkling_native_forward(ctx, dst);
++        return true;
++    }
+     switch (dst->op) {
+         case GGML_OP_ARGMAX:
+             ggml_cuda_argmax(ctx, dst);
+@@ -3318,6 +3324,7 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         ggml_tensor * node = cgraph->nodes[i];
+ 
++        if (inkling_native_node(node)) return false;
+         if (ggml_cuda_is_view_or_noop(node)) {
+             continue;
+         }
+@@ -6334,6 +6341,7 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
+ 
+ // TODO: move these functions here
+ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
++    if (inkling_native_node(op)) return true;
+     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+ 
+     // check if all the sources are allocated on this device
+diff --git a/ggml/src/ggml-cuda/inkling-native.cuh b/ggml/src/ggml-cuda/inkling-native.cuh
+new file mode 100644
+index 0000000..70c9554
+--- /dev/null
++++ b/ggml/src/ggml-cuda/inkling-native.cuh
+@@ -0,0 +1,212 @@
++#pragma once
++#include "native-kernels.cuh"
++#include <array>
++#include <fstream>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace inkling_native {
++constexpr int experts=128, rows=2304;
++struct Bank {
++    uint8_t *weight=nullptr, *scale=nullptr;
++    size_t weight_bytes=0,scale_bytes=0;
++    float outer[experts];
++    bool resident=false;
++};
++
++static void read_at(std::ifstream &f, size_t pos, void *buf, size_t len) {
++    f.seekg(pos);
++    f.read(reinterpret_cast<char *>(buf),len);
++    GGML_ASSERT(f && size_t(f.gcount())==len);
++}
++#include "prefetch.cuh"
++
++struct Runtime {
++    Prefetch *pf=nullptr;
++    ~Runtime(){delete pf;}
++    Bank banks[24][2];
++    uint8_t *stage_w=nullptr, *stage_s=nullptr;
++    half *unpacked=nullptr;
++    cudaEvent_t ready;
++    std::mutex lock;
++    Runtime() {
++        native_init_table();
++        if (auto *path=std::getenv("INKLING_PREFETCH_WEIGHTS")) pf=new Prefetch(path);
++        std::ifstream layout(std::getenv("INKLING_NATIVE_LAYOUT"));
++        std::string file;
++        std::getline(layout,file);
++        std::ifstream data(file,std::ios::binary);
++        GGML_ASSERT(layout && data);
++        size_t device_bytes=0,host_bytes=0;
++        for (int il=0;il<24;++il) for (int proj=0;proj<2;++proj) {
++            int layer,index;
++            size_t weights,scales,amax,denom;
++            layout>>layer>>index>>weights>>scales>>amax>>denom;
++            GGML_ASSERT(layout && layer==il && index==proj);
++            Bank &b=banks[il][proj];
++            const bool low=il<20;
++            const size_t n=rows*(proj ? 1152 : 2304);
++            b.weight_bytes=n/(low?2:1);
++            b.scale_bytes=n/(low?16:32);
++            b.resident=il>=6 && il<14;
++            auto load=[&](uint8_t **ptr,size_t offset,size_t bytes) {
++                if (b.resident) {
++                    std::vector<uint8_t> buffer(bytes);
++                    read_at(data,offset,buffer.data(),bytes);
++                    NATIVE_CUDA(cudaMalloc(ptr,bytes));
++                    NATIVE_CUDA(cudaMemcpy(*ptr,buffer.data(),bytes,cudaMemcpyHostToDevice));
++                    device_bytes+=bytes;
++                } else {
++                    NATIVE_CUDA(cudaMallocHost(ptr,bytes));
++                    read_at(data,offset,*ptr,bytes);
++                    host_bytes+=bytes;
++                }
++            };
++            load(&b.weight,weights,b.weight_bytes*experts);
++            load(&b.scale,scales,b.scale_bytes*experts);
++            for (auto &v:b.outer) v=1;
++            if (low) {
++                float d; read_at(data,denom,&d,sizeof(float));
++                read_at(data,amax,b.outer,sizeof(b.outer));
++                GGML_ASSERT(std::isfinite(d) && d>0);
++                for (auto &v:b.outer) { GGML_ASSERT(std::isfinite(v) && v>=0); v/=d; }
++            }
++        }
++        NATIVE_CUDA(cudaMalloc(&stage_w,rows*2304));
++        NATIVE_CUDA(cudaMalloc(&stage_s,rows*2304/16));
++        NATIVE_CUDA(cudaMalloc(&unpacked,rows*2304*sizeof(half)));
++        NATIVE_CUDA(cudaEventCreateWithFlags(&ready,cudaEventDisableTiming));
++        fprintf(stderr,"NATIVE EXPERTS resident_bytes=%zu pinned_ram_bytes=%zu layers_gpu=6..13\n",device_bytes,host_bytes);
++    }
++};
++
++static __global__ void gather(const float *input, const int *order, int k, int cols,
++                              int repeats, size_t stride1,size_t stride2, half *out, int n) {
++    int i=blockIdx.x*blockDim.x+threadIdx.x;
++    if (i>=n*cols) return;
++    int slot=order[i/cols];
++    out[i]=__float2half_rn(input[(slot/k)*stride2+((slot%k)%repeats)*stride1+i%cols]);
++}
++static __global__ void scatter(const float *in,const int *order,float *out,int n) {
++    int i=blockIdx.x*blockDim.x+threadIdx.x;
++    if (i<n*rows) out[order[i/rows]*rows+i%rows]=in[i];
++}
++} // namespace inkling_native
++
++struct InkPrediction { int ids[8]; };
++static __global__ void inkling_route_ids(const int *actual, const float *weights, InkPrediction pred,
++                                         float threshold, int *out) {
++    int i = threadIdx.x;
++    if (!weights) { out[i]=pred.ids[i]; return; }
++    int id=actual[i];
++    bool hit=false;
++    for(int j=0;j<8;++j) hit |= id==pred.ids[j];
++    out[i] = hit || weights[i]>8.0f*threshold ? id : -1;
++}
++static bool inkling_native_node(const ggml_tensor *op) {
++    if (op->op==GGML_OP_CUSTOM && (!strncmp(op->name,"ink_forced_ids-",15) ||
++                                   !strncmp(op->name,"ink_drop_ids-",13))) return true;
++    return op->op==GGML_OP_CUSTOM && op->src[0] && ggml_nelements(op->src[0])==1 &&
++        (strstr(op->src[0]->name,".ffn_gate_up_exps.weight") || strstr(op->src[0]->name,".ffn_down_exps.weight"));
++}
++
++static void inkling_native_forward(ggml_backend_cuda_context &ctx, ggml_tensor *dst) {
++    using namespace inkling_native;
++    static Runtime runtime;
++    std::lock_guard<std::mutex> guard(runtime.lock);
++    auto stream=ctx.stream();
++    NATIVE_CUDA(cudaStreamWaitEvent(stream,runtime.ready,0));
++    int slot_id=-1;
++    if(sscanf(dst->name,"ink_forced_ids-%d",&slot_id)==1 || sscanf(dst->name,"ink_drop_ids-%d",&slot_id)==1) {
++        auto *pf=runtime.pf;
++        GGML_ASSERT(pf && dst->src[0]->type==GGML_TYPE_I32);
++        int target=pf_step(slot_id);
++        auto &slot=pf->slots[target%3];
++        if(pf->decode && pf->continuous && slot.step==target && slot.generation==pf->generation){
++            InkPrediction pred;
++            for(int i=0;i<8;++i) pred.ids[i]=slot.ids[i];
++            auto *weights=dst->src[1];
++            GGML_ASSERT(!weights || (weights->type==GGML_TYPE_F32 && ggml_is_contiguous(weights)));
++            static const float threshold=strcmp(std::getenv("INKLING_ROUTE_MODE"),"drop20")==0 ? 0.20f : 0.10f;
++            inkling_route_ids<<<1,8,0,stream>>>(static_cast<int*>(dst->src[0]->data),
++                weights ? static_cast<float*>(weights->data) : nullptr,pred,threshold,static_cast<int*>(dst->data));
++            NATIVE_CUDA(cudaGetLastError());
++            ++pf->applied;
++        } else {
++            NATIVE_CUDA(cudaMemcpyAsync(dst->data,dst->src[0]->data,8*sizeof(int),cudaMemcpyDeviceToDevice,stream));
++            ++pf->fallback;
++        }
++        NATIVE_CUDA(cudaEventRecord(runtime.ready,stream));
++        return;
++    }
++    int il=-1;
++    GGML_ASSERT(sscanf(dst->src[0]->name,"blk.%d.",&il)==1 && il>=0 && il<24);
++    bool gate_up=strstr(dst->src[0]->name,"gate_up")!=nullptr;
++    auto &b=runtime.banks[il][gate_up ? 0 : 1];
++    const ggml_tensor *cur=dst->src[1],*ids=dst->src[2];
++    const int cols=cur->ne[0],k=ids->ne[0],nt=ids->ne[1],n=nt*k;
++    GGML_ASSERT(cols==(gate_up?2304:1152) && k==8 && dst->ne[0]==2304 && cur->type==GGML_TYPE_F32 &&
++                cur->nb[0]==4 && ids->type==GGML_TYPE_I32 && ids->nb[0]==4 && ggml_is_contiguous(dst));
++    auto *pf=runtime.pf;
++    if(pf && gate_up) pf->before(dst,cur,nt,stream);
++    std::vector<int> selected(n);
++    NATIVE_CUDA(cudaMemcpy2DAsync(selected.data(),k*4,ids->data,ids->nb[1],k*4,nt,cudaMemcpyDeviceToHost,stream));
++    NATIVE_CUDA(cudaStreamSynchronize(stream));
++    if(pf && gate_up) pf->submit(runtime.banks);
++    std::array<std::vector<int>,experts> by_expert;
++    for (int i=0;i<n;++i) { if (selected[i]==-1) {
++            GGML_ASSERT(pf && nt==1 && !strncmp(dst->src[2]->name,"ink_drop_ids-",13));
++            NATIVE_CUDA(cudaMemsetAsync(static_cast<float*>(dst->data)+i*rows,0,rows*sizeof(float),stream));
++            ++(gate_up ? pf->dropped_gate : pf->dropped_down);
++            continue;
++        }
++        GGML_ASSERT(selected[i]>=0 && selected[i]<experts); by_expert[selected[i]].push_back(i); }
++    const auto *input=static_cast<const float *>(cur->data);
++    auto *output=static_cast<float *>(dst->data);
++    ggml_cuda_pool_alloc<int> order_dev(ctx.pool(),nt>1 ? n : 1);
++    ggml_cuda_pool_alloc<half> input_dev(ctx.pool(),nt>1 ? size_t(n)*cols : 1);
++    ggml_cuda_pool_alloc<float> result_dev(ctx.pool(),nt>1 ? size_t(n)*rows : 1);
++    std::vector<int> order;
++    if (nt>1) {
++        order.reserve(n);
++        for (const auto &group:by_expert) order.insert(order.end(),group.begin(),group.end());
++        NATIVE_CUDA(cudaMemcpyAsync(order_dev.ptr,order.data(),n*sizeof(int),cudaMemcpyHostToDevice,stream));
++        gather<<<(n*cols+255)/256,256,0,stream>>>(input,order_dev.ptr,k,cols,cur->ne[1],cur->nb[1]/4,cur->nb[2]/4,input_dev.ptr,n);
++    }
++    int offset=0;
++    const float one=1,zero=0;
++    auto blas=ctx.cublas_handle();
++    CUBLAS_CHECK(cublasSetStream(blas,stream));
++    for (int e=0;e<experts;++e) {
++        int count=by_expert[e].size();
++        if (!count) continue;
++        const uint8_t *weight=b.weight+size_t(e)*b.weight_bytes, *scale=b.scale+size_t(e)*b.scale_bytes;
++        if (!b.resident && !(pf && nt==1 && pf->find(il,e,gate_up,b,weight,scale,stream))) {
++            if(pf && pf->decode && nt==1) pf->demand_bytes+=b.weight_bytes+b.scale_bytes;
++            NATIVE_CUDA(cudaMemcpyAsync(runtime.stage_w,weight,b.weight_bytes,cudaMemcpyHostToDevice,stream));
++            NATIVE_CUDA(cudaMemcpyAsync(runtime.stage_s,scale,b.scale_bytes,cudaMemcpyHostToDevice,stream));
++            weight=runtime.stage_w; scale=runtime.stage_s;
++        }
++        if (nt==1) {
++            for (int slot:by_expert[e]) {
++                const float *x=input+(slot%cur->ne[1])*cur->nb[1]/4;
++                float *y=output+slot*rows;
++                if (il<20) native_decode<true><<<rows/4,128,0,stream>>>(weight,scale,b.outer[e],cols,gate_up,x,y);
++                else native_decode<false><<<rows/4,128,0,stream>>>(weight,scale,b.outer[e],cols,gate_up,x,y);
++            }
++        } else {
++            int blocks=(rows*cols+255)/256;
++            if (il<20) native_unpack<true><<<blocks,256,0,stream>>>(weight,scale,b.outer[e],cols,gate_up,runtime.unpacked);
++            else native_unpack<false><<<blocks,256,0,stream>>>(weight,scale,b.outer[e],cols,gate_up,runtime.unpacked);
++            CUBLAS_CHECK(cublasGemmEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,rows,count,cols,&one,
++                runtime.unpacked,CUDA_R_16F,cols,input_dev.ptr+size_t(offset)*cols,CUDA_R_16F,cols,
++                &zero,result_dev.ptr+size_t(offset)*rows,CUDA_R_32F,rows,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
++            offset+=count;
++        }
++    }
++    if (nt>1) scatter<<<(n*rows+255)/256,256,0,stream>>>(result_dev.ptr,order_dev.ptr,output,n);
++    NATIVE_CUDA(cudaGetLastError());
++    if(pf) pf->consumed(gate_up,stream);
++    NATIVE_CUDA(cudaEventRecord(runtime.ready,stream));
++}
+diff --git a/ggml/src/ggml-cuda/native-kernels.cuh b/ggml/src/ggml-cuda/native-kernels.cuh
+new file mode 100644
+index 0000000..13033dc
+--- /dev/null
++++ b/ggml/src/ggml-cuda/native-kernels.cuh
+@@ -0,0 +1,61 @@
++#pragma once
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++
++#define NATIVE_CUDA(call) do { cudaError_t s_=(call); if(s_ != cudaSuccess) { \
++    fprintf(stderr, "Inkling CUDA error at %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(s_)); abort(); } } while (0)
++
++static __constant__ float native_e4m3[256];
++static __constant__ float native_e2m1[16] = {0,.5,1,1.5,2,3,4,6,-0.f,-.5,-1,-1.5,-2,-3,-4,-6};
++static void native_init_table() {
++    float values[256];
++    for (int i=0;i<256;++i) {
++        int e=(i&127)>>3, m=i&7;
++        float v=e ? std::ldexp(1.f+m/8.f,e-7) : std::ldexp(float(m),-9);
++        values[i]=(i&127)==127 ? NAN : (i&128 ? -v : v);
++    }
++    NATIVE_CUDA(cudaMemcpyToSymbol(native_e4m3,values,sizeof(values)));
++}
++
++template<bool nvfp4>
++static __device__ __forceinline__ float native_weight(const uint8_t *weights, const uint8_t *scales,
++                                                        const int i, float outer) {
++    if (nvfp4) {
++        int v=weights[i/2];
++        return (native_e2m1[(i&1) ? v>>4 : v&15]*native_e4m3[scales[i/16]])*outer;
++    }
++    return ldexpf(native_e4m3[weights[i]],int(scales[i/32])-127);
++}
++
++static __device__ __forceinline__ int native_row(int row, bool gate_up) {
++    // The checkpoint alternates gate/up rows. llama.cpp expects the two complete halves.
++    return gate_up ? 2*(row%1152)+row/1152 : row;
++}
++
++template<bool nvfp4>
++static __global__ void native_unpack(const uint8_t *weights, const uint8_t *scales, float outer,
++                                     int cols, bool gate_up, half *output) {
++    int i=blockIdx.x*blockDim.x+threadIdx.x;
++    if (i>=2304*cols) return;
++    int source=native_row(i/cols,gate_up)*cols+i%cols;
++    output[i]=__float2half_rn(native_weight<nvfp4>(weights,scales,source,outer));
++}
++
++template<bool nvfp4>
++static __global__ void native_decode(const uint8_t *weights, const uint8_t *scales, float outer,
++                                     int cols, bool gate_up, const float *input, float *output) {
++    int lane=threadIdx.x%32, row=(blockIdx.x*blockDim.x+threadIdx.x)/32;
++    if (row>=2304) return;
++    int base=native_row(row,gate_up)*cols;
++    float sum=0.f;
++    for (int col=lane; col<cols; col+=32) {
++        float w=__half2float(__float2half_rn(native_weight<nvfp4>(weights,scales,base+col,outer)));
++        sum=fmaf(w,__half2float(__float2half_rn(input[col])),sum);
++    }
++    for (int delta=16;delta;delta/=2) sum+=__shfl_down_sync(0xffffffff,sum,delta);
++    if (!lane) output[row]=sum;
++}
+diff --git a/ggml/src/ggml-cuda/prefetch.cuh b/ggml/src/ggml-cuda/prefetch.cuh
+new file mode 100644
+index 0000000..1d5b124
+--- /dev/null
++++ b/ggml/src/ggml-cuda/prefetch.cuh
+@@ -0,0 +1,188 @@
++// Included inside inkling_native, after the pinned-RAM Bank definition.
++constexpr int pf_width=2304, pf_features=3*pf_width, pf_out=128;
++static int pf_physical(int step) { return step<6 ? step : (step<42 ? 6+(step-6)%12 : step-24); }
++static int pf_step(int slot) { return slot<18 ? slot : (slot<24 ? slot+24 : slot-6); }
++static bool pf_offloaded(int s) { int p=pf_physical(s); return p<6 || p>=14; }
++
++struct PFHead {
++    float *mean=nullptr,*inverse=nullptr;
++    half *project=nullptr,*bias=nullptr,*refine=nullptr,*bias2=nullptr;
++};
++
++static __global__ void pf_standardize(const float *embedding,const float *previous,const float *earlier,
++                                      PFHead head,half *normalized) {
++    int i=blockIdx.x*blockDim.x+threadIdx.x;
++    if(i>=pf_features) return;
++    float f=i<pf_width ? embedding[i] : i<2*pf_width ? previous[i-pf_width] : earlier[i-2*pf_width];
++    f=__half2float(__float2half_rn(f));
++    normalized[i]=__float2half_rn((f-head.mean[i])*head.inverse[i]);
++}
++
++template<int N,bool first>
++static __global__ void pf_linear(const half *x,const half *w,const half *bias,half *out,half *initial) {
++    const int row=blockIdx.x,lane=threadIdx.x;
++    float sum=0;
++    for(int i=lane;i<N;i+=128) sum=fmaf(__half2float(x[i]),__half2float(w[row*N+i]),sum);
++    for(int d=16;d;d/=2) sum+=__shfl_down_sync(0xffffffff,sum,d);
++    __shared__ float warp[4];
++    if((lane&31)==0) warp[lane/32]=sum;
++    __syncthreads();
++    if(lane==0){
++        float val=__half2float(__float2half_rn(warp[0]+warp[1]+warp[2]+warp[3]+__half2float(bias[row])));
++        if(first) { initial[row]=__float2half_rn(val);out[row]=__float2half_rn(val/(1.f+expf(-val))); }
++        else out[row]=__float2half_rn(val+__half2float(initial[row]));
++    }
++}
++
++static __global__ void pf_top8(const half *scores,int *ids) {
++    if(threadIdx.x!=0) return;
++    int best[8];float values[8];
++    for(int j=0;j<8;++j){best[j]=-1;values[j]=-INFINITY;}
++    for(int e=0;e<128;++e){
++        float v=__half2float(scores[e]);
++        if(v<=values[7]) continue;
++        int j=7;
++        while(j && v>values[j-1]) {values[j]=values[j-1];best[j]=best[j-1];--j;}
++        values[j]=v;best[j]=e;
++    }
++    for(int j=0;j<8;++j) ids[j]=best[j];
++}
++
++struct PFSlot {
++    uint8_t *data=nullptr;
++    cudaEvent_t ready[8], used;
++    int ids[8],step=-1;
++    uint64_t generation=0;
++};
++
++struct Prefetch {
++    PFHead heads[48]{};
++    PFSlot slots[3]{};
++    cudaStream_t copies;
++    float *previous=nullptr,*embedding=nullptr;
++    half *normalized=nullptr,*activated=nullptr,*initial=nullptr,*scores=nullptr;
++    int *device_ids=nullptr,*host_ids=nullptr,*position=nullptr;
++    uint64_t generation=0,predictions=0,hits=0,demand_bytes=0,spec_bytes=0,tokens=0;
++    int step=-1,last_position=-1;
++    bool tracking=false,decode=false,continuous=false,issued=false;
++    static constexpr size_t gate_w=2304ull*2304, down_w=2304ull*1152;
++    static constexpr size_t down_offset=gate_w+gate_w/16;
++    static constexpr size_t expert_stride=down_offset+down_w+down_w/16;
++
++    template<class T> static void load(std::ifstream &file,T **ptr,size_t n) {
++        std::vector<T> temp(n);file.read(reinterpret_cast<char *>(temp.data()),n*sizeof(T));GGML_ASSERT(file.good());
++        NATIVE_CUDA(cudaMalloc(ptr,n*sizeof(T)));NATIVE_CUDA(cudaMemcpy(*ptr,temp.data(),n*sizeof(T),cudaMemcpyHostToDevice));
++    }
++    explicit Prefetch(const char *path) {
++        std::ifstream file(path,std::ios::binary);uint32_t h[4];
++        file.read(reinterpret_cast<char *>(h),sizeof(h));GGML_ASSERT(file.good() && h[0]==0x324B4E49 && h[1]==1 && h[2]==2304 && h[3]==128);
++        for(int s=2;s<48;++s) if(pf_offloaded(s)){
++            uint32_t key;file.read(reinterpret_cast<char *>(&key),4);GGML_ASSERT(key==uint32_t(s));
++            auto &head=heads[s];load(file,&head.mean,pf_features);load(file,&head.inverse,pf_features);
++            load(file,&head.project,128*pf_features);load(file,&head.bias,128);load(file,&head.refine,128*128);load(file,&head.bias2,128);
++        }
++        GGML_ASSERT(file.peek()==std::ifstream::traits_type::eof());
++        NATIVE_CUDA(cudaStreamCreateWithFlags(&copies,cudaStreamNonBlocking));
++        for(auto &s:slots){
++            NATIVE_CUDA(cudaMalloc(&s.data,8*expert_stride));
++            NATIVE_CUDA(cudaEventCreateWithFlags(&s.used,cudaEventDisableTiming));
++            for(auto &e:s.ready) NATIVE_CUDA(cudaEventCreateWithFlags(&e,cudaEventDisableTiming));
++        }
++        NATIVE_CUDA(cudaMalloc(&previous,48*pf_width*sizeof(float)));
++        NATIVE_CUDA(cudaMemset(previous,0,48*pf_width*sizeof(float)));
++        NATIVE_CUDA(cudaMalloc(&embedding,pf_width*sizeof(float)));NATIVE_CUDA(cudaMalloc(&normalized,pf_features*sizeof(half)));
++        NATIVE_CUDA(cudaMalloc(&activated,128*sizeof(half)));NATIVE_CUDA(cudaMalloc(&initial,128*sizeof(half)));
++        NATIVE_CUDA(cudaMalloc(&scores,128*sizeof(half)));NATIVE_CUDA(cudaMalloc(&device_ids,8*sizeof(int)));
++        NATIVE_CUDA(cudaMallocHost(&host_ids,8*sizeof(int)));NATIVE_CUDA(cudaMallocHost(&position,sizeof(int)));
++        fprintf(stderr,"PREFETCH enabled lead=2 packed_slots=3 experts_per_slot=8 heads=22\n");
++    }
++    // Called immediately before the existing router-ID D2H fence. Predictions and positions
++    // piggyback on that fence, so there is no extra stream synchronization per prediction.
++    void before(ggml_tensor *dst,const ggml_tensor *cur,int nt,cudaStream_t stream) {
++        int slot=-1; GGML_ASSERT(sscanf(dst->name,"ffn_moe_gate_up-%d",&slot)==1 && slot>=0 && slot<48);
++        int next=pf_step(slot);
++        if(next==0) {
++            bool complete=step==47 && tracking;
++            ++generation;tracking=dst->src[3]!=nullptr;decode=tracking && dst->src[4]!=nullptr && nt==1;
++            continuous=decode && complete;
++            if(tracking){
++                auto *pos=dst->src[3];
++                GGML_ASSERT(pos->type==GGML_TYPE_I32 && pos->ne[0]>=nt);
++                NATIVE_CUDA(cudaMemcpyAsync(position,static_cast<const int *>(pos->data)+nt-1,4,cudaMemcpyDefault,stream));
++            }
++            if(decode){
++                auto *emb=dst->src[4];GGML_ASSERT(emb->type==GGML_TYPE_F32 && ggml_nelements(emb)==pf_width);
++                NATIVE_CUDA(cudaMemcpyAsync(embedding,emb->data,pf_width*sizeof(float),cudaMemcpyDefault,stream));
++            }
++        } else if(next!=step+1) { tracking=false;decode=false;continuous=false; }
++        step=next;
++        int target=step+2;
++        issued=continuous && target<48 && pf_offloaded(target);
++        if(issued) {
++            auto head=heads[target];
++            pf_standardize<<<(pf_features+255)/256,256,0,stream>>>(embedding,previous+target*pf_width,static_cast<const float *>(cur->data),head,normalized);
++            pf_linear<pf_features,true><<<128,128,0,stream>>>(normalized,head.project,head.bias,activated,initial);
++            pf_linear<128,false><<<128,128,0,stream>>>(activated,head.refine,head.bias2,scores,initial);
++            pf_top8<<<1,1,0,stream>>>(scores,device_ids);
++            NATIVE_CUDA(cudaMemcpyAsync(host_ids,device_ids,8*sizeof(int),cudaMemcpyDeviceToHost,stream));
++        }
++        if(tracking && step>=2 && pf_offloaded(step)){
++            auto *last=static_cast<const uint8_t *>(cur->data)+(nt-1)*cur->nb[2];
++            NATIVE_CUDA(cudaMemcpyAsync(previous+step*pf_width,last,pf_width*sizeof(float),cudaMemcpyDeviceToDevice,stream));
++        }
++    }
++    void submit(Bank (&banks)[24][2]){
++        if(step==0 && tracking) {
++            continuous=continuous && *position==last_position+1;last_position=*position;
++            if(decode) ++tokens;
++        }
++        if(!issued || !continuous) return;
++        int target=step+2,layer=pf_physical(target);
++        auto &slot=slots[target%3];
++        NATIVE_CUDA(cudaStreamWaitEvent(copies,slot.used,0));
++        slot.step=target;slot.generation=generation;
++        for(int j=0;j<8;++j){
++            int e=host_ids[j];GGML_ASSERT(e>=0 && e<128);slot.ids[j]=e;
++            for(int proj=0;proj<2;++proj){
++                const Bank &b=banks[layer][proj];GGML_ASSERT(!b.resident);
++                uint8_t *ptr=slot.data+j*expert_stride+(proj ? down_offset : 0);
++                NATIVE_CUDA(cudaMemcpyAsync(ptr,b.weight+e*b.weight_bytes,b.weight_bytes,cudaMemcpyHostToDevice,copies));
++                NATIVE_CUDA(cudaMemcpyAsync(ptr+b.weight_bytes,b.scale+e*b.scale_bytes,b.scale_bytes,cudaMemcpyHostToDevice,copies));
++                spec_bytes+=b.weight_bytes+b.scale_bytes;
++            }
++            NATIVE_CUDA(cudaEventRecord(slot.ready[j],copies));
++        }
++        ++predictions;
++    }
++    bool find(int physical,int expert,bool gate,const Bank &b,const uint8_t *&w,const uint8_t *&s,cudaStream_t stream){
++        if(!decode || step<2 || physical!=pf_physical(step)) return false;
++        auto &slot=slots[step%3];
++        if(slot.generation!=generation || slot.step!=step) return false;
++        for(int j=0;j<8;++j) if(slot.ids[j]==expert){
++            NATIVE_CUDA(cudaStreamWaitEvent(stream,slot.ready[j],0));
++            w=slot.data+j*expert_stride+(gate?0:down_offset);s=w+b.weight_bytes;
++            if(gate) ++hits;
++            return true;
++        }
++        return false;
++    }
++    void consumed(bool gate,cudaStream_t stream){
++        if(gate || !decode || step<2) return;
++        auto &slot=slots[step%3];
++        if(slot.step==step && slot.generation==generation) NATIVE_CUDA(cudaEventRecord(slot.used,stream));
++    }
++    unsigned long long applied=0, fallback=0, dropped_gate=0, dropped_down=0;
++    ~Prefetch(){
++        fprintf(stderr,"POLICY applied=%llu fallback=%llu gate_skips=%llu down_skips=%llu\n",
++                applied,fallback,dropped_gate,dropped_down);
++        fprintf(stderr,"PREFETCH final tokens=%llu predictions=%llu hits=%llu speculative_bytes=%llu decode_demand_bytes=%llu\n",
++            (unsigned long long)tokens,(unsigned long long)predictions,(unsigned long long)hits,
++            (unsigned long long)spec_bytes,(unsigned long long)demand_bytes);
++        // All allocations live for the lifetime of the process-wide single-model native runtime.
++        if(cudaStreamSynchronize(copies)!=cudaSuccess) return;
++        for(auto &s:slots){cudaFree(s.data);cudaEventDestroy(s.used);for(auto &e:s.ready) cudaEventDestroy(e);}
++        for(auto &h:heads) if(h.mean){cudaFree(h.mean);cudaFree(h.inverse);cudaFree(h.project);cudaFree(h.bias);cudaFree(h.refine);cudaFree(h.bias2);}
++        cudaFree(previous);cudaFree(embedding);cudaFree(normalized);cudaFree(activated);cudaFree(initial);cudaFree(scores);cudaFree(device_ids);
++        cudaFreeHost(host_ids);cudaFreeHost(position);cudaStreamDestroy(copies);
++    }
++};
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index c5c9ddf..0e71c6f 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1889,6 +1889,22 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+           ggml_tensor * w_s,
+           ggml_tensor * slots,
+                  bool   cached) const {
++    if (model.arch == LLM_ARCH_INKLING2_LOOP && ggml_nelements(w) == 1 && std::getenv("INKLING_NATIVE_LAYOUT")) {
++        GGML_ASSERT(!slots && !w_s && loras->empty());
++        ggml_tensor * inputs[5] = {w, cur, ids, nullptr, nullptr};
++        int input_count = 3;
++        if (std::getenv("INKLING_PREFETCH_WEIGHTS") && cparams.n_seq_max == 1 && ubatch.n_seqs_unq == 1 &&
++                ubatch.token && strcmp(w->name, "blk.0.ffn_gate_up_exps.weight") == 0) {
++            inputs[input_count++] = ggml_graph_get_tensor(gf, "inp_pos");
++            GGML_ASSERT(inputs[3]);
++            if (n_tokens == 1) {
++                inputs[input_count++] = ggml_graph_get_tensor(gf, "inkling_pf_embedding");
++                GGML_ASSERT(inputs[4]);
++            }
++        }
++        return ggml_custom_4d(ctx0, GGML_TYPE_F32, 2304, ids->ne[0], ids->ne[1], 1,
++            inputs, input_count, [](ggml_tensor *, int, int, void *) { GGML_ABORT("native experts require CUDA"); }, 1, nullptr);
++    }
+     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+     // the experts in the MoE cache are selected by their slots
+@@ -2495,6 +2511,24 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(selected_experts->src[0], "ffn_moe_argsort", il);
+     }
+     cb(selected_experts, "ffn_moe_topk", il);
++    const char *policy = std::getenv("INKLING_ROUTE_MODE");
++    const int execution = il < 18 ? il : (il < 24 ? il+24 : il-6);
++    const int physical = execution < 6 ? execution : (execution < 42 ? 6+(execution-6)%12 : execution-24);
++    const bool apply_policy = policy && std::getenv("INKLING_PREFETCH_WEIGHTS") &&
++        arch == LLM_ARCH_INKLING2_LOOP && ubatch.token && cparams.n_seq_max == 1 &&
++        ubatch.n_seqs_unq == 1 && n_tokens == 1 && ubatch.n_tokens == 1 &&
++        execution >= 2 && (physical < 6 || physical >= 14);
++    auto routed_ids = [&](ggml_tensor *ids, ggml_tensor *weights) {
++        GGML_ASSERT(n_expert_used == 8 && norm_w && w_scale == 8.0f);
++        ggml_tensor *inputs[] = {ids, weights};
++        ggml_tensor *node = ggml_custom_4d(ctx0, GGML_TYPE_I32, 8,1,1,1, inputs, weights ? 2 : 1,
++            [](ggml_tensor *, int, int, void *) { GGML_ABORT("Inkling routing requires CUDA"); }, 1, nullptr);
++        cb(node, weights ? "ink_drop_ids" : "ink_forced_ids", il);
++        return node;
++    };
++    if (apply_policy && strcmp(policy, "forced8") == 0)
++        selected_experts = routed_ids(selected_experts, nullptr);
++
+ 
+     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
+         // TODO: Use scalar div instead when/if implemented
+@@ -2560,6 +2594,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         }
+     }
+ 
++    ggml_tensor *execution_ids = selected_experts;
++    if (apply_policy && strcmp(policy, "forced8") != 0) {
++        GGML_ASSERT(strcmp(policy, "drop10")==0 || strcmp(policy, "drop20")==0);
++        execution_ids = routed_ids(selected_experts, weights);
++    }
+     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
+     ggml_build_forward_expand(gf, cur);
+ 
+@@ -2739,7 +2778,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     };
+ 
+     ggml_tensor * experts = cache.slots == nullptr ?
+-        build_experts(cur, selected_experts, nullptr, true) :
++        build_experts(cur, execution_ids, nullptr, true) :
+         moe_cache->build_experts(*this, cache, cur, selected_experts,
+                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
+                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 3e43ef4..156038e 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -151,8 +151,8 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
+         layer.ffn_norm         = create_tensor(tn(LLM_TENSOR_FFN_NORM,         "weight", i), {n_embd}, 0);
+         layer.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, 0);
+         layer.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, TENSOR_NOT_REQUIRED);
+-        layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
+-        layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
++        layer.ffn_gate_up_exps = std::getenv("INKLING_NATIVE_LAYOUT") ? create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {1}, 0) : create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
++        layer.ffn_down_exps    = std::getenv("INKLING_NATIVE_LAYOUT") ? create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {1}, 0) : create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+     }
+ }
+ 
+@@ -267,6 +267,11 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
+         cur = build_norm(cur, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
+     }
+ 
++    if (model.arch == LLM_ARCH_INKLING2_LOOP && std::getenv("INKLING_PREFETCH_WEIGHTS") &&
++            std::getenv("INKLING_NATIVE_LAYOUT") && cparams.n_seq_max == 1 && ubatch.n_seqs_unq == 1 && ubatch.token) {
++        ggml_build_forward_expand(gf, inp_pos);
++        if (n_tokens == 1) ggml_set_name(cur, "inkling_pf_embedding");
++    }
+     return cur;
+ }
+ 

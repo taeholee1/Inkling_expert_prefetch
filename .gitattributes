@@ -1,0 +1,3 @@
+# Unified diffs preserve leading spaces on blank context lines.
+*.patch -whitespace
+predictor/*.bin binary

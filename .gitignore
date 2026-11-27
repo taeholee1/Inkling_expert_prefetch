@@ -1,0 +1,10 @@
+/work/
+/.venv/
+__pycache__/
+*.pyc
+*.log
+*.safetensors
+*.gguf
+.env
+.env.*
+.DS_Store
