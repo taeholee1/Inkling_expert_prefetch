@@ -49,8 +49,11 @@ def train_one(step,seed,recipe,x,y,teacher,w,vx,vy,mean,scale,counts,folder):
         model.train()
         for ix in torch.randperm(len(x),device='cuda').split(1024):
             opt.zero_grad(set_to_none=True)
-            with torch.autocast('cuda',dtype=torch.float16):
-                logp=F.log_softmax(model(x[ix]).float(),dim=1)
+            # Volta's half-precision backward GEMM can reject very small tail batches.
+            mixed = len(ix) >= 8
+            batch = x[ix] if mixed else x[ix].float()
+            with torch.autocast('cuda',dtype=torch.float16,enabled=mixed):
+                logp=F.log_softmax(model(batch).float(),dim=1)
                 per=-.5*(logp.gather(1,y[ix]).mean(1)+(teacher[ix]*logp).sum(1))
                 loss=(per*w[ix]).mean() if recipe=='length_balanced' else per.mean()
             scaler.scale(loss).backward();scaler.step(opt);scaler.update()
